@@ -310,23 +310,14 @@ check_gen_tcp(TcpSock) ->
     end.
 
 gen_tcp_snd_msg(S = {TcpSock, _, _}, Msg) ->
-    Len = byte_size(Msg),
-    case gen_tcp:send(TcpSock, <<Len:16, Msg/binary>>) of
+    case gen_tcp:send(TcpSock, Msg) of
         ok               -> {ok, S};
         Err = {error, _} -> Err
     end.
 
-gen_tcp_rcv_msg({TcpSock, Active, Buf}, Timeout) ->
+gen_tcp_rcv_msg({_TcpSock, _Active, Buf}, Timeout) ->
     receive {tcp, TcpSock, Data} ->
-        %% Immediately re-set {active, once}
-        [ inet:setopts(TcpSock, [{active, once}]) || Active == once ],
-        case <<Buf/binary, Data/binary>> of
-            Buf1 = <<Len:16, Rest/binary>> when byte_size(Rest) < Len ->
-                gen_tcp_rcv_msg({TcpSock, true, Buf1}, Timeout);
-            <<Len:16, Rest/binary>> ->
-                <<Data1:Len/binary, Buf1/binary>> = Rest,
-                {ok, Data1, {TcpSock, true, Buf1}}
-        end
+        {ok, Data, {TcpSock, true, Buf}}
     after Timeout ->
         {error, timeout}
     end.

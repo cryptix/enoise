@@ -147,13 +147,10 @@ handle_active(S, _Pid, _NewActive) ->
 
 handle_data(S = #state{ rawbuf = Buf, rx = Rx }, Data) ->
     case <<Buf/binary, Data/binary>> of
-        B = <<Len:16, Rest/binary>> when Len > byte_size(Rest) ->
-            {S#state{ rawbuf = B }, []}; %% Not a full Noise message - save it
-        <<Len:16, Rest/binary>> ->
-            <<Msg:Len/binary, Rest2/binary>> = Rest,
+        Msg when byte_size(Msg) > 0 ->
             case enoise_cipher_state:decrypt_with_ad(Rx, <<>>, Msg) of
                 {ok, Rx1, Msg1} ->
-                    {S1, Msgs} = handle_data(S#state{ rawbuf = Rest2, rx = Rx1 }, <<>>),
+                    {S1, Msgs} = handle_data(S#state{ rx = Rx1 }, <<>>),
                     {S1, [Msg1 | Msgs]};
                 {error, _} ->
                     error({enoise_error, decrypt_input_failed})
@@ -178,7 +175,7 @@ handle_msgs(S = #state{ msgbuf = [Msg | Msgs], active = {once, Delivered}, owner
 
 handle_send(S = #state{ tcp_sock = TcpSock, tx = Tx }, Data) ->
     {ok, Tx1, Msg} = enoise_cipher_state:encrypt_with_ad(Tx, <<>>, Data),
-    case gen_tcp:send(TcpSock, <<(byte_size(Msg)):16, Msg/binary>>) of
+    case gen_tcp:send(TcpSock, Msg) of
         ok               -> {ok, S#state{ tx = Tx1 }};
         Err = {error, _} -> {Err, S}
     end.
