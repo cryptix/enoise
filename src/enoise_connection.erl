@@ -153,7 +153,7 @@ handle_active(S, _Pid, _NewActive) ->
     {{error, not_owner}, S}.
 
 %% Cable framing: state machine for length + segments
-handle_data(S = #state{ cable_buffer = Buf, cable_state = CableState, rx = Rx }, Data) ->
+handle_data(S = #state{ cable_buffer = Buf}, Data) ->
     NewBuf = <<Buf/binary, Data/binary>>,
     process_cable_frames(S#state{ cable_buffer = NewBuf }, []).
 
@@ -270,7 +270,7 @@ send_cable_frame(TcpSock, Tx, LengthCiphertext, Segments) ->
             Err
     end.
 
-send_segments(TcpSock, Tx, []) ->
+send_segments(_TcpSock, Tx, []) ->
     {ok, Tx};
 send_segments(TcpSock, Tx, [Segment | Rest]) ->
     {ok, Tx1, Ciphertext} = enoise_cipher_state:encrypt_with_ad(Tx, <<>>, Segment),
