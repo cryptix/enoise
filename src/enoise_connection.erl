@@ -25,7 +25,14 @@
 
 -record(enoise, { pid }).
 
--record(state, {rx, tx, owner, owner_ref, tcp_sock, active, msgbuf = [], rawbuf = <<>>}).
+%% Cable framing constants
+-define(MAX_SEGMENT_SIZE, 65519). % Maximum plaintext per segment
+-define(MAC_SIZE, 16).             % AEAD tag size
+-define(LENGTH_CIPHERTEXT_SIZE, 20). % 4 bytes length + 16 MAC
+
+-record(state, {rx, tx, owner, owner_ref, tcp_sock, active, msgbuf = [], rawbuf = <<>>,
+                cable_state = expecting_length, % expecting_length | {expecting_segments, Remaining, Collected}
+                cable_buffer = <<>>}).
 
 %% -- API --------------------------------------------------------------------
 start_link(TcpSock, Rx, Tx, Owner, {Active0, Buf}) ->
@@ -145,18 +152,68 @@ handle_active(S = #state{ owner = Pid, tcp_sock = TcpSock }, Pid, Active) ->
 handle_active(S, _Pid, _NewActive) ->
     {{error, not_owner}, S}.
 
-handle_data(S = #state{ rawbuf = Buf, rx = Rx }, Data) ->
-    case <<Buf/binary, Data/binary>> of
-        Msg when byte_size(Msg) > 0 ->
-            case enoise_cipher_state:decrypt_with_ad(Rx, <<>>, Msg) of
-                {ok, Rx1, Msg1} ->
-                    {S1, Msgs} = handle_data(S#state{ rx = Rx1 }, <<>>),
-                    {S1, [Msg1 | Msgs]};
+%% Cable framing: state machine for length + segments
+handle_data(S = #state{ cable_buffer = Buf, cable_state = CableState, rx = Rx }, Data) ->
+    NewBuf = <<Buf/binary, Data/binary>>,
+    process_cable_frames(S#state{ cable_buffer = NewBuf }, []).
+
+process_cable_frames(S = #state{ cable_buffer = Buf, cable_state = expecting_length, rx = Rx }, Acc) ->
+    case byte_size(Buf) >= ?LENGTH_CIPHERTEXT_SIZE of
+        true ->
+            <<LengthCiphertext:?LENGTH_CIPHERTEXT_SIZE/binary, Rest/binary>> = Buf,
+            case enoise_cipher_state:decrypt_with_ad(Rx, <<>>, LengthCiphertext) of
+                {ok, Rx1, <<TotalCiphertextLen:32/little-unsigned-integer>>} ->
+                    % Now expect segments
+                    S1 = S#state{
+                        cable_buffer = Rest,
+                        cable_state = {expecting_segments, TotalCiphertextLen, <<>>},
+                        rx = Rx1
+                    },
+                    process_cable_frames(S1, Acc);
                 {error, _} ->
-                    error({enoise_error, decrypt_input_failed})
+                    error({enoise_error, decrypt_length_failed})
             end;
-        EmptyOrSingleByte ->
-            {S#state{ rawbuf = EmptyOrSingleByte }, []}
+        false ->
+            % Not enough data yet
+            {S#state{ cable_buffer = Buf }, lists:reverse(Acc)}
+    end;
+
+process_cable_frames(S = #state{ cable_buffer = Buf, cable_state = {expecting_segments, Remaining, Collected}, rx = Rx }, Acc) ->
+    if
+        Remaining =:= 0 ->
+            % Message complete!
+            S1 = S#state{
+                cable_state = expecting_length,
+                cable_buffer = Buf
+            },
+            process_cable_frames(S1, [Collected | Acc]);
+        Remaining > 0 ->
+            % Calculate next segment ciphertext size
+            MaxSegmentCiphertext = ?MAX_SEGMENT_SIZE + ?MAC_SIZE,
+            NextSegmentSize = min(Remaining, MaxSegmentCiphertext),
+
+            case byte_size(Buf) >= NextSegmentSize of
+                true ->
+                    <<SegmentCiphertext:NextSegmentSize/binary, Rest/binary>> = Buf,
+                    case enoise_cipher_state:decrypt_with_ad(Rx, <<>>, SegmentCiphertext) of
+                        {ok, Rx1, PlaintextSegment} ->
+                            NewCollected = <<Collected/binary, PlaintextSegment/binary>>,
+                            NewRemaining = Remaining - NextSegmentSize,
+                            S1 = S#state{
+                                cable_buffer = Rest,
+                                cable_state = {expecting_segments, NewRemaining, NewCollected},
+                                rx = Rx1
+                            },
+                            process_cable_frames(S1, Acc);
+                        {error, _} ->
+                            error({enoise_error, decrypt_segment_failed})
+                    end;
+                false ->
+                    % Not enough data yet
+                    {S, lists:reverse(Acc)}
+            end;
+        true ->
+            error({enoise_error, negative_remaining_bytes})
     end.
 
 handle_msgs(S = #state{ msgbuf = [] }) ->
@@ -173,11 +230,55 @@ handle_msgs(S = #state{ msgbuf = [Msg | Msgs], active = {once, Delivered}, owner
             S#state{ msgbuf = Msgs, active = {once, true} }
     end.
 
+%% Cable framing on send: segment message, send length + segments
 handle_send(S = #state{ tcp_sock = TcpSock, tx = Tx }, Data) ->
-    {ok, Tx1, Msg} = enoise_cipher_state:encrypt_with_ad(Tx, <<>>, Data),
-    case gen_tcp:send(TcpSock, Msg) of
-        ok               -> {ok, S#state{ tx = Tx1 }};
-        Err = {error, _} -> {Err, S}
+    MessageLen = byte_size(Data),
+
+    % Segment the message
+    Segments = segment_message(Data, []),
+
+    % Calculate total ciphertext length (plaintext + MAC for each segment)
+    NumSegments = length(Segments),
+    TotalCiphertextLen = MessageLen + (NumSegments * ?MAC_SIZE),
+
+    % Encrypt length prefix
+    LengthBytes = <<TotalCiphertextLen:32/little-unsigned-integer>>,
+    {ok, Tx1, LengthCiphertext} = enoise_cipher_state:encrypt_with_ad(Tx, <<>>, LengthBytes),
+
+    % Encrypt and send all segments
+    case send_cable_frame(TcpSock, Tx1, LengthCiphertext, Segments) of
+        {ok, TxFinal} ->
+            {ok, S#state{ tx = TxFinal }};
+        {error, _} = Err ->
+            {Err, S}
+    end.
+
+segment_message(<<>>, Acc) ->
+    lists:reverse(Acc);
+segment_message(Data, Acc) when byte_size(Data) =< ?MAX_SEGMENT_SIZE ->
+    lists:reverse([Data | Acc]);
+segment_message(Data, Acc) ->
+    <<Segment:?MAX_SEGMENT_SIZE/binary, Rest/binary>> = Data,
+    segment_message(Rest, [Segment | Acc]).
+
+send_cable_frame(TcpSock, Tx, LengthCiphertext, Segments) ->
+    % Send length first
+    case gen_tcp:send(TcpSock, LengthCiphertext) of
+        ok ->
+            send_segments(TcpSock, Tx, Segments);
+        Err = {error, _} ->
+            Err
+    end.
+
+send_segments(TcpSock, Tx, []) ->
+    {ok, Tx};
+send_segments(TcpSock, Tx, [Segment | Rest]) ->
+    {ok, Tx1, Ciphertext} = enoise_cipher_state:encrypt_with_ad(Tx, <<>>, Segment),
+    case gen_tcp:send(TcpSock, Ciphertext) of
+        ok ->
+            send_segments(TcpSock, Tx1, Rest);
+        Err = {error, _} ->
+            Err
     end.
 
 set_active(#state{ msgbuf = [], active = {once, _}, tcp_sock = TcpSock }) ->
